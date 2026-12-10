@@ -82,6 +82,11 @@ summary { cursor: pointer; font-weight: 650; }
 .review-item { padding: 16px; }
 .review-item h2 { margin-bottom: 7px; }
 .review-item .question-meta { margin: 0 0 8px; }
+.history { margin-top: 20px; padding: 20px 24px; }
+.history > p { margin-top: 8px; }
+.history-list { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.history-entry { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; text-align: left; }
+.notice { width: min(900px, calc(100% - 36px)); margin: 12px auto 0; padding: 10px 15px; color: var(--accent); background: var(--wash); border-radius: 8px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 580px) {
   .mode-grid { grid-template-columns: 1fr; gap: 12px; }
@@ -98,6 +103,7 @@ summary { cursor: pointer; font-weight: 650; }
     <button class="button" id="back" hidden>返回模式选择</button>
   </div>
 </header>
+<p id="storage-notice" class="notice" role="status" hidden>此浏览器暂时无法保存进度或考试记录。</p>
 <main id="main">
   <noscript>请启用 JavaScript 后重新打开页面。</noscript>
 </main>
@@ -108,10 +114,17 @@ const bank = JSON.parse(document.querySelector('#bank').textContent);
 const questions = new Map(bank.map((question) => [question.id, question]));
 const total = 50;
 const points = 2;
-const storageKey = 'mico23-politicalquiz-v1';
+const historyLimit = 3;
+const repeatLimit = Math.floor(total * 0.3);
+const sessionKey = 'mico23-politicalquiz-v1';
+const practiceKey = 'mico23-politicalquiz-practice-v1';
+const historyKey = 'mico23-politicalquiz-history-v1';
 const main = document.querySelector('#main');
 const back = document.querySelector('#back');
-let session = load();
+const storageNotice = document.querySelector('#storage-notice');
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+let session = loadSession();
+let viewedRecord = null;
 let reviewAll = false;
 let navigatorOpen = false;
 
@@ -131,20 +144,59 @@ function button(text, handler, className = '', disabled = false) {
   return element;
 }
 
-function load() {
+function readLocal(key) {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey));
-    if (saved && ['practice', 'exam'].includes(saved.mode) && saved.ids.length === total
-      && new Set(saved.ids).size === total && saved.ids.every((id) => questions.has(id))
-      && Number.isInteger(saved.index) && saved.index >= 0 && saved.index < total) return saved;
+    return JSON.parse(localStorage.getItem(key));
+  } catch {
+    storageNotice.hidden = false;
+    return null;
+  }
+}
+
+function writeLocal(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    storageNotice.hidden = false;
+  }
+}
+
+function validSession(saved) {
+  return saved && ['practice', 'exam'].includes(saved.mode) && Array.isArray(saved.ids)
+    && saved.ids.length === total && new Set(saved.ids).size === total
+    && saved.ids.every((id) => questions.has(id)) && Number.isInteger(saved.index)
+    && saved.index >= 0 && saved.index < total && saved.answers && saved.checked;
+}
+
+function loadPractice() {
+  const saved = readLocal(practiceKey);
+  return validSession(saved) && saved.mode === 'practice' ? saved : null;
+}
+
+function loadHistory() {
+  const saved = readLocal(historyKey);
+  return Array.isArray(saved) ? saved.slice(0, historyLimit) : [];
+}
+
+function loadSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(sessionKey));
+    if (validSession(saved)) {
+      if (saved.mode === 'exam') return saved;
+      const practice = loadPractice();
+      if (practice) return practice;
+      writeLocal(practiceKey, saved);
+      return saved;
+    }
   } catch {}
   return null;
 }
 
 function save() {
+  if (session?.mode === 'practice') writeLocal(practiceKey, session);
   try {
-    if (session) sessionStorage.setItem(storageKey, JSON.stringify(session));
-    else sessionStorage.removeItem(storageKey);
+    if (session) sessionStorage.setItem(sessionKey, JSON.stringify(session));
+    else sessionStorage.removeItem(sessionKey);
   } catch {}
 }
 
@@ -152,13 +204,28 @@ function focusHeading() {
   main.querySelector('h1')?.focus();
 }
 
-function start(mode) {
+function drawQuestions(mode) {
   const ids = bank.map(({ id }) => id);
   for (let index = ids.length - 1; index > 0; index -= 1) {
     const other = Math.floor(Math.random() * (index + 1));
     [ids[index], ids[other]] = [ids[other], ids[index]];
   }
-  session = { mode, ids: ids.slice(0, total), index: 0, answers: {}, checked: {}, submitted: false };
+  if (mode === 'practice') return ids.slice(0, total);
+  const recent = new Set(loadHistory().flatMap(({ items }) => items.map(({ question }) => question.id)));
+  let repeats = 0;
+  return ids.filter((id) => {
+    if (!recent.has(id)) return true;
+    if (repeats >= repeatLimit) return false;
+    repeats += 1;
+    return true;
+  }).slice(0, total);
+}
+
+function start(mode, { resume = false } = {}) {
+  viewedRecord = null;
+  session = (resume ? loadPractice() : null) ?? {
+    mode, ids: drawQuestions(mode), index: 0, answers: {}, checked: {}, submitted: false,
+  };
   navigatorOpen = false;
   reviewAll = false;
   save();
@@ -174,18 +241,27 @@ function go(index) {
 }
 
 function submit() {
+  if (session.submitted) return;
   const ready = session.mode === 'exam'
     ? session.ids.every((id) => session.answers[id]?.length)
     : session.ids.every((id) => session.checked[id]);
   if (!ready) return;
   session.submitted = true;
+  if (session.mode === 'exam') {
+    const record = {
+      id: crypto.randomUUID(),
+      submittedAt: new Date().toISOString(),
+      items: session.ids.map((id) => ({ question: questions.get(id), chosen: session.answers[id] })),
+    };
+    writeLocal(historyKey, [record, ...loadHistory()].slice(0, historyLimit));
+  }
   save();
   render();
   focusHeading();
 }
 
-function isCorrect(question) {
-  return [...(session.answers[question.id] ?? [])].sort().join('') === [...question.answer].sort().join('');
+function isCorrect(question, chosen) {
+  return [...chosen].sort().join('') === [...question.answer].sort().join('');
 }
 
 function answerText(question, keys) {
@@ -203,28 +279,57 @@ function meta(question) {
   ]);
 }
 
-function answerDetails(question) {
+function answerDetails(question, chosen) {
   return [
-    make('p', { text: '你的答案：' + answerText(question, session.answers[question.id] ?? []) }),
+    make('p', { text: '你的答案：' + answerText(question, chosen) }),
     make('p', { text: '正确答案：' + answerText(question, question.answer) }),
     make('p', { className: 'explanation', text: '解析：' + (question.explanation || '原题暂无解析') }),
   ];
 }
 
 function renderHome() {
-  const card = (title, description, name, mode) => make('section', { className: 'panel mode-card' }, [
+  const practice = loadPractice();
+  const count = practice?.ids.filter((id) => practice.checked[id]).length ?? 0;
+  const card = (title, description, name, startMode) => make('section', { className: 'panel mode-card' }, [
     make('h2', { text: title }),
     make('p', { text: description }),
-    button(name, () => start(mode), 'primary'),
+    button(name, startMode, 'primary'),
   ]);
   main.append(
     make('h1', { text: 'politicalquiz', attrs: { tabindex: '-1' } }),
-    make('p', { className: 'intro', text: '题库共 ' + bank.length + ' 题。每次从题库随机抽取 ' + total + ' 道不同的题。' }),
+    make('p', { className: 'intro', text: '题库共 ' + bank.length + ' 题。每套抽取 ' + total + ' 道不同的题。' }),
     make('div', { className: 'mode-grid' }, [
-      card('练习模式', '每题作答后立即判正误，并显示正确答案和解析。', '开始练习', 'practice'),
-      card('考试模式', '答完 50 题后统一交卷。每题 2 分，满分 100 分，交卷后可回看错题。', '开始考试', 'exam'),
+      card('练习模式', practice ? '本轮已完成 ' + count + ' / ' + total + ' 题。' : '每题作答后显示正误、答案和解析。',
+        practice?.submitted ? '查看练习结果' : practice ? '继续练习' : '开始练习', () => start('practice', { resume: true })),
+      card('考试模式', '答完 50 题后交卷，满分 100 分。与最近三次考试合计最多重复 15 题。', '开始考试', () => start('exam')),
     ]),
   );
+  renderHistory();
+}
+
+function renderHistory() {
+  const records = loadHistory();
+  const history = make('section', { className: 'panel history' }, [
+    make('h2', { text: '最近三次考试' }),
+  ]);
+  if (!records.length) {
+    history.append(make('p', { className: 'subtle', text: '交卷后，记录会保存在当前浏览器。' }));
+  } else {
+    const entries = records.map((record) => {
+      const correct = record.items.filter(({ question, chosen }) => isCorrect(question, chosen)).length;
+      const entry = button('', () => {
+        viewedRecord = record;
+        reviewAll = false;
+        render();
+        focusHeading();
+      }, 'history-entry');
+      entry.append(make('span', { text: dateFormat.format(new Date(record.submittedAt)) }),
+        make('span', { text: correct * points + ' 分 · 查看详情' }));
+      return make('li', {}, [entry]);
+    });
+    history.append(make('ul', { className: 'history-list' }, entries));
+  }
+  main.append(history);
 }
 
 function renderNavigator() {
@@ -308,11 +413,12 @@ function renderQuestion() {
   const title = make('h1', { className: 'stem', text: question.stem, attrs: { tabindex: '-1' } });
   const card = make('section', { className: 'panel question-card' }, [meta(question), title, options]);
   if (locked) {
-    const correct = isCorrect(question);
+    const chosen = session.answers[question.id];
+    const correct = isCorrect(question, chosen);
     card.append(make('section', {
       className: 'feedback' + (correct ? ' correct' : ''),
       attrs: { id: 'feedback', tabindex: '-1' },
-    }, [make('strong', { text: correct ? '回答正确' : '回答错误' }), ...answerDetails(question)]));
+    }, [make('strong', { text: correct ? '回答正确' : '回答错误' }), ...answerDetails(question, chosen)]));
   }
   card.append(actions);
   main.append(
@@ -327,12 +433,17 @@ function renderQuestion() {
 }
 
 function renderResults() {
-  const items = session.ids.map((id) => questions.get(id));
-  const wrong = items.filter((question) => !isCorrect(question)).length;
+  const items = (viewedRecord?.items ?? session.ids.map((id) => ({
+    question: questions.get(id), chosen: session.answers[id],
+  }))).map((item, index) => ({ ...item, number: index + 1 }));
+  const missed = items.filter(({ question, chosen }) => !isCorrect(question, chosen));
+  const wrong = missed.length;
   const correct = items.length - wrong;
-  const selected = reviewAll ? items : items.filter((question) => !isCorrect(question));
+  const selected = reviewAll ? items : missed;
+  const exam = Boolean(viewedRecord) || session.mode === 'exam';
   main.append(make('section', { className: 'panel results' }, [
-    make('h1', { text: session.mode === 'exam' ? '考试结果' : '练习结果', attrs: { tabindex: '-1' } }),
+    make('h1', { text: exam ? '考试结果' : '练习结果', attrs: { tabindex: '-1' } }),
+    ...(viewedRecord ? [make('p', { className: 'subtle', text: dateFormat.format(new Date(viewedRecord.submittedAt)) })] : []),
     make('p', { className: 'score' }, [String(correct * points), make('small', { text: ' / ' + total * points + ' 分' })]),
     make('p', { className: 'subtle', text: '答对 ' + correct + ' 题，答错 ' + wrong + ' 题' }),
     make('div', { className: 'button-row' }, [
@@ -341,20 +452,19 @@ function renderResults() {
         render();
         document.querySelector('#review-heading').focus();
       }),
-      button('再抽一套', () => start(session.mode), 'primary'),
+      button('再抽一套', () => start(exam ? 'exam' : 'practice'), 'primary'),
     ]),
   ]));
   const review = make('section', { className: 'review' }, [
     make('h2', { text: reviewAll ? '全部题目' : '错题回顾', attrs: { id: 'review-heading', tabindex: '-1' } }),
   ]);
   if (!selected.length) review.append(make('p', { className: 'subtle', text: '这一套没有错题。' }));
-  for (const question of selected) {
-    const number = session.ids.indexOf(question.id) + 1;
+  for (const { question, chosen, number } of selected) {
     review.append(make('article', { className: 'panel review-item' }, [
       meta(question),
       make('h2', { text: '第 ' + number + ' 题 · ' + question.stem }),
-      make('strong', { text: isCorrect(question) ? '回答正确' : '回答错误' }),
-      ...answerDetails(question),
+      make('strong', { text: isCorrect(question, chosen) ? '回答正确' : '回答错误' }),
+      ...answerDetails(question, chosen),
     ]));
   }
   main.append(review);
@@ -362,14 +472,16 @@ function renderResults() {
 
 function render() {
   main.replaceChildren();
-  back.hidden = !session;
-  if (!session) renderHome();
+  back.hidden = !session && !viewedRecord;
+  if (viewedRecord) renderResults();
+  else if (!session) renderHome();
   else if (session.submitted) renderResults();
   else renderQuestion();
 }
 
 back.addEventListener('click', () => {
-  if (!session.submitted && !confirm('返回后，本轮已作答的内容会清除。确定返回？')) return;
+  if (session?.mode === 'exam' && !session.submitted && !confirm('返回后，本轮未交卷的答案会清除。确定返回？')) return;
+  viewedRecord = null;
   session = null;
   save();
   render();
